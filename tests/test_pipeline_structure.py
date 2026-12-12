@@ -1,3 +1,4 @@
+import ast
 import json
 import subprocess
 import sys
@@ -23,6 +24,28 @@ from scripts.pipeline.stages import (
 
 
 class ProcessFacadeTests(unittest.TestCase):
+    def test_production_modules_do_not_load_a_second_copy_by_bare_name(self):
+        local = {p.stem for p in SCRIPTS.glob("*.py")} | {"pipeline"}
+        for path in SCRIPTS.rglob("*.py"):
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+                    names = [node.module]
+                else:
+                    continue
+                for name in names:
+                    self.assertNotIn(name.partition(".")[0], local,
+                                     f"{path}:{node.lineno}: use scripts.{name}")
+
+    def test_process_facade_delegates_argument_definitions(self):
+        self.assertIs(process.build_process_parser, build_process_parser)
+        tree = ast.parse((SCRIPTS / "process.py").read_bytes())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                self.assertNotEqual(node.func.attr, "add_argument", node.lineno)
+
     def test_episode_options_remains_reexported_from_process(self):
         self.assertIs(process.EpisodeOptions, EpisodeOptions)
         self.assertEqual(EpisodeOptions(html_only=True).mode, "html-only")
@@ -160,17 +183,11 @@ class PipelineStageMapTests(unittest.TestCase):
             self.EXPECTED_KEYS,
         )
 
-    def test_documentation_covers_every_stage_and_ci_command(self):
-        module_map = (ROOT / "docs" / "module-map.md").read_text(
-            encoding="utf-8")
-        for key in self.EXPECTED_KEYS:
-            self.assertIn(f"`{key}`", module_map)
-        tests_readme = (ROOT / "tests" / "README.md").read_text(
-            encoding="utf-8")
-        self.assertIn(
-            "unittest discover -s tests -p 'test_*.py' -v",
-            tests_readme,
-        )
+    def test_correction_never_claims_the_raw_transcript_as_output(self):
+        self.assertEqual(artifact_producers("原始转录.txt"), (stage_by_key("source-acquisition"),))
+        correction = stage_by_key("transcript-correction")
+        self.assertIn("转录_纠错.txt", correction.outputs)
+        self.assertNotIn("原始转录.txt", correction.updates)
 
 
 class PackagingContractTests(unittest.TestCase):

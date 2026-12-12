@@ -36,8 +36,7 @@ __pycache__/
 *.pyc
 *.pyo
 *.egg-info/
-.venv/
-.venv-alignment/
+.venv*/
 venv/
 
 # Local Cloudflare / agent / editor state
@@ -45,6 +44,8 @@ venv/
 .claude/
 .codex/
 .agents/
+.pi/
+.cursor/
 .vscode/
 .idea/
 .mcp.json

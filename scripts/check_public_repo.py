@@ -19,8 +19,9 @@ PRIVATE_PREFIXES = (
     ".claude/",
     ".codex/",
     ".agents/",
-    ".venv/",
-    ".venv-alignment/",
+    ".pi/",
+    ".cursor/",
+    "venv/",
 )
 PRIVATE_EXACT = {
     ".env",
@@ -43,9 +44,15 @@ PRIVATE_ARTIFACT_NAMES = {
     "source_relevance_cache.json",
     "summary_map.json",
     "ai_review.json",
+    "review_repair.json",
     "quality_report.json",
     "tts_manifest.json",
     "publish_report.json",
+}
+PRIVATE_ARTIFACT_DIRS = {
+    "editorial_fact_check_batches",
+    "ai_review_failures",
+    "ai_review_contract_failures",
 }
 PRIVATE_BRANCH_PREFIXES = ("private-", "private/")
 LOCAL_PATH_PATTERNS = (
@@ -93,15 +100,15 @@ def is_private_branch(branch: str) -> bool:
 def privacy_reason(path: str) -> str | None:
     if path in PRIVATE_EXACT:
         return "local secret/tool state"
-    if path.startswith(PRIVATE_PREFIXES):
+    if path.startswith(PRIVATE_PREFIXES) or (path.startswith(".venv") and "/" in path):
         return "private local directory"
     if path.startswith("site/") and path not in ALLOWED_SITE_FILES:
         return "generated site output"
-    if Path(path).suffix.lower() in PRIVATE_MEDIA_SUFFIXES:
+    artifact = Path(path)
+    if artifact.suffix.lower() in PRIVATE_MEDIA_SUFFIXES:
         return "source/generated media"
-    if Path(path).name in PRIVATE_ARTIFACT_NAMES:
-        return "podcast content artifact"
-    if "editorial_fact_check_batches" in Path(path).parts:
+    if (artifact.name in PRIVATE_ARTIFACT_NAMES
+            or PRIVATE_ARTIFACT_DIRS.intersection(artifact.parent.parts)):
         return "podcast content artifact"
     if "/audio/" in f"/{path}":
         return "audio directory"
@@ -122,27 +129,30 @@ def find_violations(paths: list[str]) -> list[tuple[str, str]]:
         if reason:
             violations.append((path, reason))
             continue
-        file_path = ROOT / path
-        try:
-            if not file_path.is_file() or file_path.stat().st_size > MAX_TEXT_SCAN_BYTES:
+        # A clean working copy can hide sensitive bytes already staged for commit.
+        if int(_git("cat-file", "-s", f":{path}")) <= MAX_TEXT_SCAN_BYTES:
+            blob = _git("cat-file", "blob", f":{path}")
+            reason = text_privacy_reason(blob.decode("utf-8", errors="replace"))
+            if reason:
+                violations.append((path, reason))
                 continue
-            text = file_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        reason = text_privacy_reason(text)
-        if reason:
-            violations.append((path, reason))
+        file_path = ROOT / path
+        if (not file_path.is_symlink() and file_path.is_file()
+                and file_path.stat().st_size <= MAX_TEXT_SCAN_BYTES):
+            reason = text_privacy_reason(file_path.read_text(encoding="utf-8", errors="replace"))
+            if reason:
+                violations.append((path, reason))
     return violations
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="检查 Git 索引中是否混入不能公开推送的播客内容或本地状态。"
+        description="检查 Git 索引及其工作树文件是否混入私有内容或本地状态。"
     )
     parser.add_argument(
         "--allow-private-branch",
         action="store_true",
-        help="只检查当前索引；允许在 private-* / private/* 本地分支运行。",
+        help="允许在 private-* / private/* 本地分支检查索引和工作树。",
     )
     parser.add_argument(
         "--allow-detached-head",
@@ -153,7 +163,8 @@ def main() -> int:
 
     branch = branch_context()
     branch_is_private = is_private_branch(branch)
-    violations = find_violations(tracked_files())
+    paths = tracked_files()
+    violations = find_violations(paths)
 
     if violations:
         print("[public-check] 发现不能进入公开 Git tree 的文件：")
@@ -176,9 +187,9 @@ def main() -> int:
         )
         return 2
 
-    print(f"[public-check] 通过：{len(tracked_files())} 个已跟踪文件均符合公开边界。")
+    print(f"[public-check] 通过：{len(paths)} 个已跟踪文件均符合公开边界。")
     if branch_is_private:
-        print("[public-check] 注意：仅验证当前索引；未证明私有分支历史已经脱敏。")
+        print("[public-check] 注意：仅验证当前索引和工作树；未证明私有分支历史已经脱敏。")
     return 0
 
 
