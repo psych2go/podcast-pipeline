@@ -1,5 +1,6 @@
 import importlib.util
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -17,16 +18,20 @@ def load_public_checker():
 
 
 class RepositoryNavigationTests(unittest.TestCase):
-    def test_active_entry_docs_route_to_canonical_commands(self):
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-        claude = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
-
-        for text in (readme, agents, claude):
-            self.assertIn("scripts/process.py", text)
-            self.assertIn("scripts/catalog.py finish", text)
-            self.assertIn("finish-batch", text)
-            self.assertIn("check_public_repo.py", text)
+    def test_public_checker_inspects_index_and_worktree_independently(self):
+        checker = load_public_checker()
+        with tempfile.TemporaryDirectory() as directory:
+            checker.ROOT = Path(directory)
+            checker._git("init", "-q")
+            path = checker.ROOT / "notes with spaces.md"
+            for staged in (True, False):
+                secret = "/" + "home" + "/someone/private"
+                path.write_text(secret if staged else "safe", encoding="utf-8")
+                checker._git("add", path.name)
+                path.write_text("safe" if staged else secret, encoding="utf-8")
+                self.assertEqual(checker.find_violations(checker.tracked_files()), [
+                    (path.name, "machine-local absolute path"),
+                ])
 
     def test_legacy_and_temporary_documents_are_absent(self):
         removed_paths = (
@@ -42,20 +47,17 @@ class RepositoryNavigationTests(unittest.TestCase):
         for path in removed_paths:
             self.assertFalse(path.exists(), f"obsolete path still exists: {path}")
 
-        self.assertTrue((ROOT / "docs" / "pipeline.md").exists())
-        self.assertTrue((ROOT / "docs" / "module-map.md").exists())
-        self.assertTrue((ROOT / "tests" / "README.md").exists())
         self.assertTrue((ROOT / "benchmarks" / "reports" / "asr-model-policy.md").exists())
         self.assertTrue((ROOT / "benchmarks" / "reports" / "multispeaker-sources.md").exists())
 
     def test_active_docs_do_not_advertise_removed_commands_or_paths(self):
         active_docs = (
             ROOT / "README.md",
-            ROOT / "AGENTS.md",
-            ROOT / "CLAUDE.md",
-            ROOT / "docs" / "pipeline.md",
-            ROOT / "docs" / "module-map.md",
-            ROOT / "tests" / "README.md",
+            ROOT / "README.en.md",
+            *ROOT.glob("AGENTS.md"),
+            *ROOT.glob("CLAUDE.md"),
+            *ROOT.glob("docs/**/*.md"),
+            *ROOT.glob("tests/**/*.md"),
             ROOT / "scripts" / "纠错提示词.md",
             ROOT / "scripts" / "讲稿提示词.md",
         )
@@ -83,6 +85,9 @@ class RepositoryNavigationTests(unittest.TestCase):
             "reports/local.json",
             ".runlogs/example.log",
             "episode.mp3",
+            ".venv-debug/bin/python",
+            ".pi/session.json",
+            ".cursor/state.json",
         )
         result = subprocess.run(
             ["git", "-c", "core.quotepath=false", "check-ignore", "--stdin"],
@@ -95,6 +100,9 @@ class RepositoryNavigationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         ignored = set(result.stdout.splitlines())
         self.assertEqual(ignored, set(private_samples))
+        checker = load_public_checker()
+        for path in private_samples:
+            self.assertIsNotNone(checker.privacy_reason(path), path)
 
         public_site_files = ("site/deploy.sh", "site/wrangler.toml")
         result = subprocess.run(
@@ -105,6 +113,34 @@ class RepositoryNavigationTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 1, result.stdout)
+
+    def test_export_denylist_only_adds_declared_artifacts_or_explicit_exceptions(self):
+        from scripts.pipeline.stages import STAGES
+
+        checker = load_public_checker()
+        declared = {name for stage in STAGES for name in (*stage.inputs, *stage.outputs)}
+        classified = checker.PRIVATE_ARTIFACT_NAMES | {
+            f"{directory}/" for directory in checker.PRIVATE_ARTIFACT_DIRS
+        }
+        # Non-stage caches require an explicit privacy decision, not a call-site guess.
+        self.assertFalse(classified - declared - {"source_relevance_cache.json"})
+
+    def test_exported_review_outputs_follow_the_stage_contract(self):
+        from scripts.pipeline.stages import stage_by_key
+
+        checker = load_public_checker()
+        outputs = stage_by_key("review-and-quality").outputs
+        self.assertTrue({"review_repair.json", "ai_review_failures/",
+                         "ai_review_contract_failures/"}.issubset(outputs))
+        for output in outputs:
+            for prefix in ("", "导出/子目录/"):
+                for suffix in (("1.json", "old/深/任意") if output.endswith("/") else ("",)):
+                    path = prefix + output + suffix
+                    self.assertEqual(checker.privacy_reason(path), "podcast content artifact", path)
+        for path in ("ai_review_failures_old/1.json", "x/not_ai_review_contract_failures/z",
+                     "review_repair.json.bak", "scripts/review_repair.py",
+                     "tests/test_ai_review.py"):
+            self.assertIsNone(checker.privacy_reason(path), path)
 
     def test_public_checker_classifies_private_artifacts(self):
         checker = load_public_checker()
